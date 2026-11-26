@@ -3,5 +3,6 @@
   "demo-api": 18081,
   "demo-worker": 18082,
   "demo-web": 18083,
-  "demo-batch": 18084
+  "demo-batch": 18084,
+  "demo-jobs": 18085
 }
