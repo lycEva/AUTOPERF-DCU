@@ -128,7 +128,7 @@ class CliTests(unittest.TestCase):
         template = port_fixture.fixture(inputs / "source plan.jmx")
         original = template.read_bytes()
         defaults = json.loads((ROOT / "ports.json").read_text(encoding="utf-8"))
-        service = "demo-api"
+        service = "demo"
         # A conflicting caller config detects accidentally resolving the default
         # ports.json relative to cwd instead of the tool directory.
         (self.cwd / "ports.json").write_text(json.dumps({service: 12345}), encoding="utf-8")

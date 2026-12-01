@@ -4,10 +4,12 @@
 One CSV row per container per sample with the four metrics CPU / VRAM / VRAM
 utilization / memory. Several containers can be monitored in one run: the GPU
 probe is shared, so every container's numbers come from the same instant.
-Statistics are gathered from two different process sets:
+CPU and memory describe the service, VRAM describes the GPU holders:
 
-  * CPU, memory  -> the container's main process tree (init + all descendants),
-                    so masters, entrypoints and sidecars that burn CPU count.
+  * CPU          -> the container cgroup counter when resolvable (whole container,
+                    no PID race), otherwise the main process tree (init + all
+                    descendants), so masters and sidecars that burn CPU count.
+  * memory       -> the container's main process tree RSS (init + descendants).
   * VRAM, VRAM % -> only the container processes that hold GPU memory
                     (`docker top` PID ∩ rocm-smi PID).
 
@@ -204,15 +206,144 @@ def parse_gpu(text):
 
 
 class Sampler:
-    def __init__(self, containers, timeout, stop, proc_root=None):
+    def __init__(self, containers, timeout, stop, proc_root=None, cgroup_root=None,
+                 cpu_source='auto'):
         if isinstance(containers, str):
             containers = [containers]
+        if cpu_source not in ('auto', 'cgroup', 'tree'):
+            raise ValueError('cpu_source must be auto, cgroup or tree')
         self.containers = list(containers)
         self.timeout = timeout
         self.stop = stop
+        self.cpu_source = cpu_source
         self.proc_root = Path(proc_root or os.environ.get('PROC_ROOT', '/proc'))
+        self.cgroup_root = Path(cgroup_root or os.environ.get('CGROUP_ROOT', '/sys/fs/cgroup'))
         self.hz = os.sysconf('SC_CLK_TCK')
+        # Per-PID CPU baseline for the process-tree source.
         self.previous = {}
+        # container -> (cgroup kind, cpuacct usage path)
+        self.cgroup = {}
+        # container -> (usage path, nanoseconds, monotonic time)
+        self.cgroup_previous = {}
+
+    def reset(self):
+        """Drop every CPU baseline so the next round starts a fresh one."""
+        self.previous = {}
+        self.cgroup_previous = {}
+
+    def _cgroup_usage(self, text):
+        """Map a /proc/<pid>/cgroup body to the container CPU usage file."""
+        for line in text.splitlines():
+            parts = line.split(':', 2)
+            if len(parts) != 3:
+                continue
+            hierarchy, controllers, relative = parts
+            relative = relative.strip().lstrip('/')
+            if not relative:
+                continue
+            if 'cpuacct' in controllers.split(','):
+                # v1 keeps the controller in its own mount (cpu,cpuacct is the
+                # same mount under a different name), or at the cgroup root.
+                for base in (self.cgroup_root / 'cpuacct',
+                             self.cgroup_root / 'cpu,cpuacct', self.cgroup_root):
+                    path = base / relative / 'cpuacct.usage'
+                    if path.is_file():
+                        return ('v1', path)
+            if hierarchy == '0' and not controllers.strip():
+                path = self.cgroup_root / relative / 'cpu.stat'
+                if path.is_file():
+                    return ('v2', path)
+        return None
+
+    def _resolve_cgroup(self, container, tree):
+        """Find the container cgroup once; any live tree PID names it."""
+        cached = self.cgroup.get(container)
+        if cached and cached[1].is_file():
+            return cached
+        self.cgroup.pop(container, None)
+        for pid in sorted(tree):
+            try:
+                text = (self.proc_root / str(pid) / 'cgroup').read_text()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            found = self._cgroup_usage(text)
+            if found:
+                self.cgroup[container] = found
+                return found
+        return None
+
+    def _cgroup_nanoseconds(self, source):
+        kind, path = source
+        text = path.read_text()
+        if kind == 'v1':
+            return int(text.strip())
+        for line in text.splitlines():
+            key, _, value = line.partition(' ')
+            if key == 'usage_usec':
+                return int(value.strip()) * 1000
+        raise ValueError('cpu.stat has no usage_usec field')
+
+    def _sample_cgroup(self, container, tree, now):
+        """Container CPU from the cgroup counter: race-free, PID-exit-proof.
+
+        Returns ``(cpu, warmup, snapshot, failures)``; ``snapshot`` is None
+        when no fresh baseline could be taken.
+        """
+        source = self._resolve_cgroup(container, tree)
+        if source is None:
+            return None, False, None, ['{}: no cgroup cpuacct for the container'.format(container)]
+        try:
+            nanoseconds = self._cgroup_nanoseconds(source)
+        except FileNotFoundError:
+            # The container went away between docker top and this read.
+            self.cgroup.pop(container, None)
+            return None, True, None, []
+        except (OSError, ValueError) as exc:
+            return None, False, None, ['{} cgroup CPU unavailable: {}'.format(container, exc)]
+        old = self.cgroup_previous.get(container)
+        path = source[1]
+        if old and old[0] == path and now > old[2] and nanoseconds >= old[1]:
+            cpu = (nanoseconds - old[1]) / 1e9 / (now - old[2]) * 100.0
+            return cpu, False, (path, nanoseconds, now), []
+        return None, True, (path, nanoseconds, now), []
+
+    def _sample_tree(self, container, tree, now):
+        """CPU of the service process tree, summed per PID that has a baseline."""
+        cpu = 0.0
+        baselined = 0
+        failures = []
+        read = {}
+        # CPU 按整个服务进程树统计：master/entrypoint/侧车不占卡，但确实在烧 CPU。
+        for pid in sorted(tree):
+            try:
+                stat = (self.proc_root / str(pid) / 'stat').read_text()
+            except FileNotFoundError:
+                # The process exited after docker top listed it. That is normal
+                # churn, not a sampling failure: it simply has no delta.
+                continue
+            except OSError as exc:
+                failures.append('{} PID {} CPU unavailable: {}'.format(container, pid, exc))
+                continue
+            try:
+                # comm can contain spaces or parentheses. Fields after its final
+                # closing parenthesis start with state; utime/stime are 12/13.
+                fields = stat[stat.rfind(')') + 2:].split()
+                ticks = int(fields[11]) + int(fields[12])
+                start = fields[19]
+            except (ValueError, IndexError) as exc:
+                failures.append('{} PID {} CPU unavailable: {}'.format(container, pid, exc))
+                continue
+            read[(container, pid)] = (ticks, start, now)
+            old = self.previous.get((container, pid))
+            if old and start == old[1] and now > old[2] and ticks >= old[0]:
+                cpu += (ticks - old[0]) * 100.0 / self.hz / (now - old[2])
+                baselined += 1
+            # A new PID (or a reused one) has no delta this round, but it must
+            # not turn the whole tree into a warmup sample: the siblings that
+            # do have a baseline are still valid.
+        return cpu, baselined, read, failures
 
     def sample(self):
         """One round for every container; the GPU probe is shared."""
@@ -220,7 +351,9 @@ class Sampler:
         count = len(self.containers)
         tops = [parse_top(text) for text in outputs[:count]]
         gpu = parse_gpu(outputs[count])
+        now = time.monotonic()
         current = {}
+        current_cgroup = {}
         results = []
         for container, top in zip(self.containers, tops):
             matched = sorted(top.keys() & gpu.keys())
@@ -233,26 +366,24 @@ class Sampler:
                       # 内存与 CPU 同口径：容器主进程树的 RSS 合计（共享页可能
                       # 重复计入，不是 cgroup 内存）。
                       'memory_gib': sum(top[p][1] for p in tree) / 1048576.0}
-            cpu = 0.0
-            warmup = False
             failures = []
-            # CPU 按整个服务进程树统计：master/entrypoint/侧车不占卡，但确实在烧 CPU。
-            for pid in sorted(tree):
-                try:
-                    # comm can contain spaces or parentheses. Fields after its final
-                    # closing parenthesis start with state; utime/stime are 12/13.
-                    stat = (self.proc_root / str(pid) / 'stat').read_text()
-                    fields = stat[stat.rfind(')') + 2:].split()
-                    ticks, start = int(fields[11]) + int(fields[12]), fields[19]
-                    now = time.monotonic()
-                    current[(container, pid)] = (ticks, start, now)
-                    old = self.previous.get((container, pid))
-                    if old and start == old[1] and now > old[2] and ticks >= old[0]:
-                        cpu += (ticks - old[0]) * 100.0 / self.hz / (now - old[2])
-                    else:
-                        warmup = True
-                except (OSError, ValueError, IndexError) as exc:
-                    failures.append('{} PID {} CPU unavailable: {}'.format(container, pid, exc))
+            cpu = None
+            warmup = False
+            if self.cpu_source == 'tree':
+                cpu, baselined, read, failures = self._sample_tree(container, tree, now)
+                current.update(read)
+                warmup = baselined == 0
+            else:
+                cpu, warmup, snapshot, failures = self._sample_cgroup(container, tree, now)
+                if snapshot is not None:
+                    current_cgroup[container] = snapshot
+                if self.cpu_source == 'auto' and failures:
+                    # No cgroup view: fall back to /proc for this container and
+                    # forget the cgroup error rather than failing the sample.
+                    failures = []
+                    cpu, baselined, read, failures = self._sample_tree(container, tree, now)
+                    current.update(read)
+                    warmup = baselined == 0
             values['cpu_pct'] = None if warmup or failures else cpu
             # "No GPU holder" is the more important signal than a missing CPU
             # baseline, so it wins; CPU stays empty until the baseline exists.
@@ -267,6 +398,7 @@ class Sampler:
             results.append({'container': container, 'values': values,
                             'status': status, 'error': '; '.join(failures)})
         self.previous = current
+        self.cgroup_previous = current_cgroup
         return results
 
 
@@ -304,7 +436,7 @@ def wait_window(path, stop):
 
 def collect(containers, output_dir, interval=0.3, timeout=2.0, duration=None,
             warmup=0, policy='tolerant', max_consecutive_failures=5,
-            max_failure_percent=1.0):
+            max_failure_percent=1.0, cpu_source='auto'):
     """Monitor one container, or several at once with a shared GPU probe."""
     if isinstance(containers, str):
         containers = [containers]
@@ -319,6 +451,8 @@ def collect(containers, output_dir, interval=0.3, timeout=2.0, duration=None,
         raise ValueError('warmup must be a non-negative integer number of seconds')
     if policy not in ('tolerant', 'strict'):
         raise ValueError('policy must be tolerant or strict')
+    if cpu_source not in ('auto', 'cgroup', 'tree'):
+        raise ValueError('cpu_source must be auto, cgroup or tree')
     if isinstance(max_consecutive_failures, bool) or not isinstance(max_consecutive_failures, int) \
             or max_consecutive_failures < 1:
         raise ValueError('max_consecutive_failures must be a positive integer')
@@ -343,7 +477,7 @@ def collect(containers, output_dir, interval=0.3, timeout=2.0, duration=None,
             stop.set()
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[sig] = signal.signal(sig, on_signal)
-    sampler = Sampler(containers, timeout, stop)
+    sampler = Sampler(containers, timeout, stop, cpu_source=cpu_source)
     started = time.monotonic()
     counts = {}
     failures = overruns = samples = 0
@@ -369,7 +503,8 @@ def collect(containers, output_dir, interval=0.3, timeout=2.0, duration=None,
                     'healthy': bool(samples > 0 and failures == 0),
                     'policy': policy,
                     'max_consecutive_failures': max_consecutive_failures,
-                    'max_failure_percent': max_failure_percent}
+                    'max_failure_percent': max_failure_percent,
+                    'cpu_source': cpu_source}
         if warmup:
             # The preflight sample is deliberately not part of the measurement,
             # and a run that never completed its window is not a success.
@@ -461,7 +596,7 @@ def collect(containers, output_dir, interval=0.3, timeout=2.0, duration=None,
                     raise
                 except Exception as exc:
                     # A gap must never be interpreted as a zero CPU reading.
-                    sampler.previous = {}
+                    sampler.reset()
                     return [{'container': name, 'values': None,
                              'status': 'timeout' if isinstance(exc, TimeoutError) else 'error',
                              'error': '{}: {}'.format(type(exc).__name__, exc)}
@@ -494,7 +629,7 @@ def collect(containers, output_dir, interval=0.3, timeout=2.0, duration=None,
                         fatal = 'initial sample failed; do not start load test'
                 if not fatal and not stop.is_set():
                     # The formal window starts from a fresh CPU baseline.
-                    sampler.previous = {}
+                    sampler.reset()
                     try:
                         window = wait_window(output / 'measurement_window.json', stop)
                     except ValueError as exc:
@@ -608,12 +743,15 @@ def main():
     parser.add_argument('--max-failure-percent', type=percentage, default=1.0,
                         help='allowed failed-sample ratio for the whole run (0-100, '
                              'tolerant policy only, equal is allowed)')
+    parser.add_argument('--cpu-source', choices=('auto', 'cgroup', 'tree'), default='auto',
+                        help='CPU source: cgroup cpuacct (whole container, race-free), '
+                             'the service process tree, or auto (cgroup when resolvable)')
     args = parser.parse_args()
     names = [name for value in args.container for name in value.split(',')]
     try:
         return collect(names, args.output_dir, args.interval, args.timeout, args.duration,
                        args.warmup, args.policy, args.max_consecutive_failures,
-                       args.max_failure_percent)
+                       args.max_failure_percent, args.cpu_source)
     except Exception as exc:
         print('ERROR monitoring: {}: {}'.format(type(exc).__name__, exc), file=sys.stderr)
         return 1

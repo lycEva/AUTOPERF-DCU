@@ -55,7 +55,8 @@ class DirectMonitoringTests(unittest.TestCase):
                         PYTHONDONTWRITEBYTECODE="1", MONITOR_MODE="direct")
         for key in ("MOCK_DOCKER_MODE", "MOCK_ROCM_MODE", "MOCK_DELAY",
                     "MOCK_JMETER_FAIL", "MOCK_JMETER_BARRIER", "MOCK_JMETER_SECONDS",
-                    "MOCK_TREE_CPU", "MOCK_STRAY_CPU"):
+                    "MOCK_TREE_CPU", "MOCK_STRAY_CPU", "MOCK_NEW_PID_AFTER_FIRST",
+                    "MOCK_CGROUP", "CGROUP_ROOT"):
             self.env.pop(key, None)
         for pid in (111, 112, 222):
             self.write_stat(pid, 20)
@@ -93,6 +94,14 @@ class DirectMonitoringTests(unittest.TestCase):
                     sys.exit("expected exactly docker top NAME -eo pid,ppid,rss")
                 pids = (222, 333) if args[1] == "worker-b" else (111, 112, 333)
                 pids = (100, 900) + pids  # 100 = init/root, 900 = stray docker-exec shell
+                if os.environ.get("MOCK_NEW_PID_AFTER_FIRST") == "1" and count > 1:
+                    pids = pids + (444,)  # a child spawned after the first sample
+                container_id = "fake-" + args[1]
+                if os.environ.get("MOCK_CGROUP") == "1":
+                    usage = (pathlib.Path(os.environ["CGROUP_ROOT"]) / "cpuacct"
+                             / "docker" / container_id / "cpuacct.usage")
+                    usage.parent.mkdir(parents=True, exist_ok=True)
+                    usage.write_text(str(1000000000 + 300000000 * count))
                 print("PID PPID RSS")
                 for pid in pids:
                     fields = ["S"] + ["0"] * 49
@@ -107,14 +116,19 @@ class DirectMonitoringTests(unittest.TestCase):
                         ticks = 20 + 200 * count
                     fields[11], fields[12], fields[19] = str(ticks), "10", str(pid * 10)
                     folder = pathlib.Path(os.environ["PROC_ROOT"]) / str(pid)
-                    if mode == "missing_proc_after_first" and count > 1:
+                    folder.mkdir(exist_ok=True)
+                    if mode == "exit_child_after_first" and pid == 333 and count > 1:
+                        # A non-GPU service process exited; docker top still
+                        # lists it until the next scan.
                         try:
                             (folder / "stat").unlink()
                         except OSError:
                             pass
                     else:
-                        folder.mkdir(exist_ok=True)
                         (folder / "stat").write_text(str(pid) + " (worker with spaces) " + " ".join(fields) + "\\n")
+                    if os.environ.get("MOCK_CGROUP") == "1":
+                        (folder / "cgroup").write_text(
+                            "3:cpu,cpuacct:/docker/" + container_id + "\\n")
                     rss = 0 if pid == 100 else (2097152 if pid == 333 else
                                                 (2097152 if pid == 222 else 524288))
                     print(pid, 1 if pid in (100, 900) else 100, rss)
@@ -371,15 +385,49 @@ class DirectMonitoringTests(unittest.TestCase):
         self.assertIs(json.loads((output / "ready.json").read_text())["ok"], False)
         self.status(output)
 
-    def test_missing_proc_cpu_remains_missing_after_warmup(self):
-        self.env["MOCK_DOCKER_MODE"] = "missing_proc_after_first"
+    def test_exited_child_is_skipped_not_a_sampling_failure(self):
+        # /proc/<pid> vanishes between docker top and the read: the process is
+        # gone, so that PID contributes no delta and the sample is still valid.
+        self.env["MOCK_DOCKER_MODE"] = "exit_child_after_first"
         result, output = self.run_collector()
-        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
         rows = self.rows(output)
         self.assertGreaterEqual(len(rows), 2)
-        self.assertTrue(all(row["cpu_pct"] == "" for row in rows))
-        self.assertTrue(any(row["error"] for row in rows[1:]))
+        self.assertTrue(all(row["cpu_pct"] != "" for row in rows[1:]), rows)
+        self.assertTrue(all(not row["error"] for row in rows), rows)
+        status = self.status(output)
+        self.assertEqual(status["failed_samples"], 0)
+        self.assertNotIn("partial", status["statuses"])
         self.assertIs(json.loads((output / "ready.json").read_text())["ok"], True)
+
+    def test_new_child_only_needs_its_own_baseline(self):
+        # A child spawned mid-run has no baseline yet, but its siblings do: the
+        # tree must keep reporting CPU instead of turning the whole sample into
+        # warmup (the old behaviour left one more empty row).
+        self.env["MOCK_NEW_PID_AFTER_FIRST"] = "1"
+        result, output = self.run_collector()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        rows = self.rows(output)
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows[0]["cpu_pct"], "")
+        self.assertTrue(all(row["cpu_pct"] != "" for row in rows[1:]), rows)
+        self.assertNotIn("warmup", [row["status"] for row in rows[1:]])
+
+    def test_cgroup_cpuacct_is_preferred_and_race_free(self):
+        # The stray exec shell burns CPU but is outside the service tree; only
+        # the cgroup source can see it, proving cpuacct is actually read.
+        cgroup = self.base / "cgroup"
+        self.env["CGROUP_ROOT"] = str(cgroup)
+        self.env["MOCK_CGROUP"] = "1"
+        self.env["MOCK_STRAY_CPU"] = "1"
+        result, output = self.run_collector()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        rows = self.rows(output)
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows[0]["cpu_pct"], "")
+        self.assertTrue(any(float(row["cpu_pct"]) > 0 for row in rows[1:] if row["cpu_pct"]),
+                        rows)
+        self.assertTrue(all(not row["error"] for row in rows), rows)
         self.status(output)
 
     def test_shared_deadline_kills_both_command_process_groups(self):

@@ -51,7 +51,7 @@ def failure_detail(status):
 
 
 def run(container, run_dir, interval, timeout, jmeter, warmup=0, policy='tolerant',
-        max_consecutive_failures=5, max_failure_percent=1.0):
+        max_consecutive_failures=5, max_failure_percent=1.0, cpu_source='auto'):
     output = Path(run_dir).resolve()
     # run_test.sh always pre-creates the run directory; a direct invocation may not.
     output.mkdir(parents=True, exist_ok=True)
@@ -72,7 +72,8 @@ def run(container, run_dir, interval, timeout, jmeter, warmup=0, policy='toleran
                      '--interval', str(interval), '--timeout', str(timeout),
                      '--warmup', str(warmup), '--policy', str(policy),
                      '--max-consecutive-failures', str(max_consecutive_failures),
-                     '--max-failure-percent', str(max_failure_percent)],
+                     '--max-failure-percent', str(max_failure_percent),
+                     '--cpu-source', str(cpu_source)],
                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 ready = output / 'ready.json'
                 deadline = time.monotonic() + timeout + 5
@@ -169,6 +170,7 @@ def main():
     parser.add_argument('--policy', choices=('tolerant', 'strict'), default='tolerant')
     parser.add_argument('--max-consecutive-failures', type=positive_int, default=5)
     parser.add_argument('--max-failure-percent', type=percentage, default=1.0)
+    parser.add_argument('--cpu-source', choices=('auto', 'cgroup', 'tree'), default='auto')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
@@ -176,7 +178,7 @@ def main():
         parser.error('JMeter command is required after --')
     return run(args.container, args.run_dir, args.interval, args.timeout, command,
                args.warmup, args.policy, args.max_consecutive_failures,
-               args.max_failure_percent)
+               args.max_failure_percent, args.cpu_source)
 
 
 if __name__ == '__main__':

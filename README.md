@@ -9,6 +9,8 @@ DCU 自动化压测与容器资源监控
 
 装成命令后可在**任意目录**调用，见 [命令行工具 dcu-bench](#命令行工具-dcu-bench任意目录执行)。
 
+> 本文档为脱敏版：示例中的服务名、端口、JMX 文件名与容器名均为占位符（如 `demo`、`examples/plan.jmx`、`18080`），仓库自带的 `ports.json` 也只是占位示例；实际使用时换成自己的服务名与端口即可，命令格式与用法不变。
+
 > **Python 必须用 `/usr/bin/python3`。** 本机 conda 的 `libffi.so.7` 指向 libffi 8.x，缺 `LIBFFI_BASE_7.0` 符号，加载系统 `libgobject` 会失败，导致绘图失败、整轮退出码 2。`run_test.sh`（以及封装它的 `dcu-bench`）已固定 `PYTHON_BIN=/usr/bin/python3`；`plot_metrics.py`/`collect_metrics.py` 入口遇到加载失败会自动用系统 Python 重新执行自己。
 
 ## 命令行工具 dcu-bench（任意目录执行）
@@ -87,19 +89,20 @@ dcu-bench ./examples/plan.jmx ./results container_a 3 600 --service demo \
 | `--monitor-policy` | `tolerant` | `strict` 时任意失败样本即判失败 |
 | `--monitor-max-consecutive-failures` | `5` | 连续失败达到即停止监控并停压测 |
 | `--monitor-max-failure-percent` | `1` | 整轮失败采样比例上限（0～100，等于允许） |
+| `--monitor-cpu-source` | `auto` | CPU 来源：`cgroup`（容器 cpuacct，无 PID 竞态）/ `tree`（服务进程树）/ `auto`（有 cgroup 就用，否则退回进程树） |
 | `--server-config` | 空 | 压测前改 workers/threads 并推进容器（改运行目录副本，源文件不动） |
 | `--workers` / `--server-threads` | 空 | 配合 `--server-config`，必须同时给 |
 | `--target-path` | `/hexapp/ai-<服务名>-serving/conf/server_config.json` | 容器内配置路径 |
 | `--config-wait` | `90` | 重启后等就绪的秒数（容器 running + 本机端口可连）；`0` 跳过探测 |
 
-也可用环境变量 `MONITOR_INTERVAL`、`MONITOR_TIMEOUT`、`MONITOR_POLICY`、`MONITOR_MAX_CONSECUTIVE_FAILURES`、`MONITOR_MAX_FAILURE_PERCENT`、`WARMUP`、`JMETER`，命令行优先。
+也可用环境变量 `MONITOR_INTERVAL`、`MONITOR_TIMEOUT`、`MONITOR_POLICY`、`MONITOR_MAX_CONSECUTIVE_FAILURES`、`MONITOR_MAX_FAILURE_PERCENT`、`MONITOR_CPU_SOURCE`、`WARMUP`、`JMETER`，命令行优先。
 
 ### 服务端口
 
-[ports.json](ports.json) 是扁平映射，容器名与端口选择无关：
+[ports.json](ports.json) 是扁平映射，容器名与端口选择无关（仓库内置的是占位示例，真值用 `--ports-config` 提供即可）：
 
 ```json
-{ "demo": 18080, "demo-api": 18081, "demo-worker": 18082, "demo-web": 18083, "demo-batch": 18084 }
+{ "demo": 18080, "demo-api": 18081, "demo-worker": 18082 }
 ```
 
 只改**启用**的 `HTTPSamplerProxy` 的 `HTTPSampler.port`，禁用采样器保持原值。
@@ -139,7 +142,7 @@ dcu-bench ./examples/plan.jmx ./results container_a 3 600 --service demo --warmu
 ```bash
 # 场景1：两个无关服务同时压测 —— 各跑一次，各自结果目录
 dcu-bench ./examples/plan.jmx ./results container_a 3 900 --service demo &
-dcu-bench ./examples/plan-b.jmx ./results container_b 5 900 --service demo &
+dcu-bench ./examples/plan-b.jmx ./results container_b 5 900 --service demo-api &
 
 # 场景2：A 调用 B —— 压测 A，A/B 画进同一批图
 dcu-bench ./examples/plan.jmx ./results svc-a 10 900 --service demo --monitor-containers svc-a,svc-b
@@ -153,12 +156,12 @@ dcu-bench ./examples/plan.jmx ./results svc-a 10 900 --service demo --monitor-co
 
 | CSV 列 | 单位 | 口径 |
 | --- | --- | --- |
-| `cpu_pct` | % | 容器主进程树读 `/proc/<pid>/stat` 的增量，100% ≈ 一个逻辑核 |
+| `cpu_pct` | % | 默认优先取容器 cgroup `cpuacct.usage` 的差值（cgroup v2 用 `cpu.stat` 的 `usage_usec`），100% ≈ 一个逻辑核；拿不到 cgroup 才退回主进程树 `/proc/<pid>/stat` 的逐 PID 差值 |
 | `vram_mib` | MiB | 占卡进程的显存合计 |
 | `vram_pct` | % | 占卡进程的 `VRAM USED(%)` 合计（不是计算利用率） |
 | `memory_gib` | GiB | 主进程树的 RSS 合计（非 cgroup，共享页可能重复计入） |
 
-首次采样或 PID 更换时 CPU 需建基线，字段留空不伪造 0；确实无 GPU 进程时记 `no_gpu_processes` 与 0 值。
+CPU 需要两次读数才能算差值：首次采样、预热后窗口起点、或切换到新的 cgroup 时留空（`warmup`），不伪造 0；确实无 GPU 进程时记 `no_gpu_processes` 与 0 值。进程树模式下逐 PID 累加差值，只有**所有** PID 都没基线才算 `warmup`，新起的子进程不会把整棵树拖成 warmup；采样时 PID 已退出（`/proc/<pid>/stat` 不存在）按正常进程更替处理，跳过该 PID，不计 `partial`/失败。`cgroup` 口径覆盖容器内所有进程（包括 `docker exec` 的侧车），`tree` 口径只算服务主进程树。
 
 ## 失败处理与判定
 

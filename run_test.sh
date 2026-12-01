@@ -51,6 +51,7 @@ MONITOR_CONTAINERS=${MONITOR_CONTAINERS:-}
 MONITOR_POLICY=${MONITOR_POLICY:-tolerant}
 MONITOR_MAX_CONSECUTIVE_FAILURES=${MONITOR_MAX_CONSECUTIVE_FAILURES:-5}
 MONITOR_MAX_FAILURE_PERCENT=${MONITOR_MAX_FAILURE_PERCENT:-1}
+MONITOR_CPU_SOURCE=${MONITOR_CPU_SOURCE:-auto}
 WARMUP=${WARMUP:-0}
 PORT=${PORT:-}
 SERVICE=${SERVICE:-}
@@ -71,6 +72,7 @@ while [ "$#" -gt 0 ]; do
     --monitor-policy) MONITOR_POLICY=$2 ;;
     --monitor-max-consecutive-failures) MONITOR_MAX_CONSECUTIVE_FAILURES=$2 ;;
     --monitor-max-failure-percent) MONITOR_MAX_FAILURE_PERCENT=$2 ;;
+    --monitor-cpu-source) MONITOR_CPU_SOURCE=$2 ;;
     --warmup) WARMUP=$2 ;;
     --port) PORT=$2 ;;
     --service) SERVICE=$2 ;;
@@ -253,4 +255,5 @@ exec "$PYTHON_BIN" "$BASE_DIR/summary_monitor/run_direct.py" \
   --policy "$MONITOR_POLICY" \
   --max-consecutive-failures "$MONITOR_MAX_CONSECUTIVE_FAILURES" \
   --max-failure-percent "$MONITOR_MAX_FAILURE_PERCENT" \
+  --cpu-source "$MONITOR_CPU_SOURCE" \
   -- "${JMETER_ARGS[@]}"
